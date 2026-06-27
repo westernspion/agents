@@ -525,7 +525,11 @@ export type ToolOutputReferencesConfig = {
   maxTotalSize?: number;
 };
 
-export type ToolExecutionEngine = 'sandbox' | 'local' | 'cloudflare-sandbox';
+export type ToolExecutionEngine =
+  | 'sandbox'
+  | 'local'
+  | 'cloudflare-sandbox'
+  | 'bedrock-agentcore';
 
 /**
  * Records pre-write file contents so callers can rewind edits/writes
@@ -953,6 +957,138 @@ export type CloudflareSandboxExecutionConfig = {
   postEditSyntaxCheck?: LocalExecutionConfig['postEditSyntaxCheck'];
 };
 
+/**
+ * Tool names accepted by AgentCore's `InvokeCodeInterpreter` operation
+ * (the `name` field). The engine bridges the LibreChat coding suite onto
+ * these primitives; see `src/tools/bedrock`. Quoted verbatim from the
+ * AgentCore Code Interpreter API reference.
+ */
+export const BEDROCK_CODE_INTERPRETER_TOOLS = [
+  'executeCode',
+  'executeCommand',
+  'startCommandExecution',
+  'getTask',
+  'stopTask',
+  'readFiles',
+  'writeFiles',
+  'listFiles',
+  'removeFiles',
+] as const;
+export type BedrockCodeInterpreterToolName =
+  (typeof BEDROCK_CODE_INTERPRETER_TOOLS)[number];
+
+/** A single `content` block on an AgentCore tool result. */
+export type BedrockCodeInterpreterContent = {
+  type?: string;
+  text?: string;
+  /** Base64 payload for binary `readFiles` content. */
+  data?: string;
+  mimeType?: string;
+  path?: string;
+};
+
+/**
+ * `structuredContent` returned by AgentCore. For code/command execution
+ * it carries the process result; file tools may echo `taskId` or leave
+ * it empty (the listing rides in `content`).
+ */
+export type BedrockCodeInterpreterStructuredContent = {
+  stdout?: string;
+  stderr?: string;
+  exitCode?: number;
+  executionTime?: number;
+  taskId?: string;
+};
+
+/** Aggregated result of one `InvokeCodeInterpreter` call (stream drained). */
+export type BedrockCodeInterpreterResult = {
+  isError?: boolean;
+  sessionId?: string;
+  content?: BedrockCodeInterpreterContent[];
+  structuredContent?: BedrockCodeInterpreterStructuredContent;
+};
+
+/** Per-tool argument shapes for `InvokeCodeInterpreter`. */
+export type BedrockCodeInterpreterArgs =
+  | { language: string; code: string; clearContext?: boolean }
+  | { command: string }
+  | { taskId: string }
+  | { paths: string[] }
+  | { content: Array<{ path: string; text: string }> }
+  | { directoryPath: string };
+
+/**
+ * Minimal seam the Bedrock engine talks to — the AgentCore equivalent of
+ * `CloudflareSandboxRuntime`. One method mirrors AgentCore's
+ * `code_client.invoke(name, arguments)` / SDK `InvokeCodeInterpreterCommand`.
+ * Implementations MUST drain the response event stream and return the
+ * aggregated tool result. The host owns session lifecycle
+ * (`StartCodeInterpreterSession` / `StopCodeInterpreterSession`); the
+ * runtime is bound to one live `sessionId`.
+ *
+ * See `createBedrockAgentCoreRuntime` for the default AWS SDK adapter.
+ */
+export interface BedrockCodeInterpreterRuntime {
+  invoke(
+    name: BedrockCodeInterpreterToolName,
+    args: BedrockCodeInterpreterArgs
+  ): Promise<BedrockCodeInterpreterResult>;
+}
+
+/**
+ * Execution settings for `engine: 'bedrock-agentcore'`. Mirrors
+ * `CloudflareSandboxExecutionConfig`: by supplying a `runtime` the engine
+ * inherits the entire local coding suite through the
+ * `WorkspaceFS` + `LocalSpawn` seams (see SPEC.md §5.2).
+ */
+export type BedrockCodeInterpreterExecutionConfig = {
+  /** Live AgentCore Code Interpreter session, or a (cached) factory. */
+  runtime:
+    | BedrockCodeInterpreterRuntime
+    | (() =>
+        | BedrockCodeInterpreterRuntime
+        | Promise<BedrockCodeInterpreterRuntime>);
+  /** Working directory inside the sandbox. Defaults to `/workspace`. */
+  workspaceRoot?: string;
+  /** Extra environment variables exported before each command. */
+  env?: Record<string, string | undefined>;
+  /** Default timeout for sandbox operations, in milliseconds. */
+  timeoutMs?: number;
+  /** Maximum stdout/stderr characters surfaced to the model. */
+  maxOutputChars?: number;
+  /**
+   * Add the built-in coding suite when `engine` is `bedrock-agentcore`.
+   * Defaults to true, matching the other process-based backends.
+   */
+  includeCodingTools?: boolean;
+  /**
+   * Optional exact coding-tool names to expose. Defaults to
+   * `BEDROCK_CODING_TOOL_NAMES` (the suite minus programmatic tool
+   * calling, which this engine does not implement — SPEC.md §10).
+   */
+  codingToolNames?: readonly string[];
+  /** Optional shell executable for bash-style tools. Defaults to `bash`. */
+  shell?: string;
+  /** Optional project-level compile check configuration. */
+  compileCheck?: LocalExecutionConfig['compileCheck'];
+  /** Optional read-only guard for mutating coding tools. */
+  readOnly?: boolean;
+  /** Permit dangerous commands that the validator otherwise blocks. */
+  allowDangerousCommands?: LocalExecutionConfig['allowDangerousCommands'];
+  /** Tree-sitter-bash AST validation pass for bash commands. */
+  bashAst?: LocalExecutionConfig['bashAst'];
+  /** Enable per-Run file checkpointing against the sandbox workspace. */
+  fileCheckpointing?: LocalExecutionConfig['fileCheckpointing'];
+  /** Maximum bytes to read in `read_file` before returning a stub. */
+  maxReadBytes?: LocalExecutionConfig['maxReadBytes'];
+  /** Controls whether `read_file` returns binary files as attachments. */
+  attachReadAttachments?: LocalExecutionConfig['attachReadAttachments'];
+  /** Maximum pre-encoding byte size to embed inline. */
+  maxAttachmentBytes?: LocalExecutionConfig['maxAttachmentBytes'];
+  /** Run a fast per-file syntax check after successful edits/writes. */
+  postEditSyntaxCheck?: LocalExecutionConfig['postEditSyntaxCheck'];
+};
+
 export type ToolExecutionConfig = {
   /** `sandbox` preserves the remote Code API behavior and is the default. */
   engine?: ToolExecutionEngine;
@@ -960,6 +1096,8 @@ export type ToolExecutionConfig = {
   local?: LocalExecutionConfig;
   /** Cloudflare Sandbox execution settings used when `engine` is `cloudflare-sandbox`. */
   cloudflare?: CloudflareSandboxExecutionConfig;
+  /** AgentCore Code Interpreter settings used when `engine` is `bedrock-agentcore`. */
+  bedrock?: BedrockCodeInterpreterExecutionConfig;
 };
 
 export type ProgrammaticCache = {

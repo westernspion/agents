@@ -1,5 +1,11 @@
 import type * as t from '@/types';
 import {
+  createBedrockCodingToolBundle,
+  createBedrockCodingTools,
+  createBedrockExecutionTool,
+  BEDROCK_CODING_TOOL_NAMES,
+} from '@/tools/bedrock';
+import {
   createLocalBashProgrammaticToolCallingTool,
   createLocalProgrammaticToolCallingTool,
 } from './LocalProgrammaticToolCalling';
@@ -49,12 +55,18 @@ function shouldUseCloudflareSandboxExecution(
   return config?.engine === 'cloudflare-sandbox';
 }
 
+function shouldUseBedrockExecution(config?: t.ToolExecutionConfig): boolean {
+  return config?.engine === 'bedrock-agentcore';
+}
+
 function shouldIncludeCodingTools(config?: t.ToolExecutionConfig): boolean {
   return (
     (shouldUseLocalExecution(config) &&
       config?.local?.includeCodingTools !== false) ||
     (shouldUseCloudflareSandboxExecution(config) &&
-      config?.cloudflare?.includeCodingTools !== false)
+      config?.cloudflare?.includeCodingTools !== false) ||
+    (shouldUseBedrockExecution(config) &&
+      config?.bedrock?.includeCodingTools !== false)
   );
 }
 
@@ -69,13 +81,129 @@ function getCloudflareConfig(
   return config.cloudflare;
 }
 
-function getSelectedCloudflareCodingToolNames(
-  config: t.CloudflareSandboxExecutionConfig
-): Set<string> {
-  return new Set(config.codingToolNames ?? LOCAL_CODING_BUNDLE_NAMES);
+function getBedrockConfig(
+  config?: t.ToolExecutionConfig
+): t.BedrockCodeInterpreterExecutionConfig {
+  if (config?.bedrock == null) {
+    throw new Error(
+      'toolExecution.bedrock is required when engine is "bedrock-agentcore".'
+    );
+  }
+  return config.bedrock;
 }
 
-function filterCloudflareCodingToolAllowlist(
+/**
+ * Engine-agnostic factory set for the external-sandbox engines (Cloudflare,
+ * Bedrock AgentCore). Both are Tier-2 backends that present the local
+ * coding suite via the `WorkspaceFS` + `LocalSpawn` seams, so the binding,
+ * execution, and registry resolution is identical once parameterized by
+ * these hooks. Each method resolves its own engine config from
+ * `toolExecution` so the per-engine config type stays encapsulated and the
+ * adapters share one (non-generic) shape. See SPEC.md §8.
+ */
+type ExternalSandboxEngineAdapter = {
+  includeCodingTools: (toolExecution?: t.ToolExecutionConfig) => boolean;
+  selectedCodingToolNames: (
+    toolExecution?: t.ToolExecutionConfig
+  ) => Set<string>;
+  fileCheckpointingEnabled: (toolExecution?: t.ToolExecutionConfig) => boolean;
+  createCodingTools: (toolExecution?: t.ToolExecutionConfig) => t.GenericTool[];
+  createCodingToolBundle: (
+    toolExecution: t.ToolExecutionConfig | undefined,
+    options: { checkpointer?: t.LocalFileCheckpointer }
+  ) => { tools: t.GenericTool[]; checkpointer?: t.LocalFileCheckpointer };
+  createExecutionTool: (
+    name: string,
+    toolExecution?: t.ToolExecutionConfig
+  ) => t.GenericTool | undefined;
+};
+
+function makeExternalSandboxAdapter<C>(parts: {
+  resolveConfig: (toolExecution?: t.ToolExecutionConfig) => C;
+  includeCodingTools: (config: C) => boolean;
+  selectedCodingToolNames: (config: C) => Set<string>;
+  fileCheckpointingEnabled: (config: C) => boolean;
+  createCodingTools: (config: C) => t.GenericTool[];
+  createCodingToolBundle: (
+    config: C,
+    options: { checkpointer?: t.LocalFileCheckpointer }
+  ) => { tools: t.GenericTool[]; checkpointer?: t.LocalFileCheckpointer };
+  createExecutionTool: (name: string, config: C) => t.GenericTool | undefined;
+}): ExternalSandboxEngineAdapter {
+  return {
+    includeCodingTools: (te) =>
+      parts.includeCodingTools(parts.resolveConfig(te)),
+    selectedCodingToolNames: (te) =>
+      parts.selectedCodingToolNames(parts.resolveConfig(te)),
+    fileCheckpointingEnabled: (te) =>
+      parts.fileCheckpointingEnabled(parts.resolveConfig(te)),
+    createCodingTools: (te) => parts.createCodingTools(parts.resolveConfig(te)),
+    createCodingToolBundle: (te, options) =>
+      parts.createCodingToolBundle(parts.resolveConfig(te), options),
+    createExecutionTool: (name, te) =>
+      parts.createExecutionTool(name, parts.resolveConfig(te)),
+  };
+}
+
+const cloudflareAdapter =
+  makeExternalSandboxAdapter<t.CloudflareSandboxExecutionConfig>({
+    resolveConfig: getCloudflareConfig,
+    includeCodingTools: (config) => config.includeCodingTools !== false,
+    selectedCodingToolNames: (config) =>
+      new Set(config.codingToolNames ?? LOCAL_CODING_BUNDLE_NAMES),
+    fileCheckpointingEnabled: (config) => config.fileCheckpointing === true,
+    createCodingTools: (config) => createCloudflareCodingTools(config),
+    createCodingToolBundle: (config, options) =>
+      createCloudflareCodingToolBundle(config, options),
+    createExecutionTool: (name, config) =>
+      createCloudflareExecutionTool(name, config),
+  });
+
+const bedrockAdapter =
+  makeExternalSandboxAdapter<t.BedrockCodeInterpreterExecutionConfig>({
+    resolveConfig: getBedrockConfig,
+    includeCodingTools: (config) => config.includeCodingTools !== false,
+    selectedCodingToolNames: (config) =>
+      new Set(config.codingToolNames ?? BEDROCK_CODING_TOOL_NAMES),
+    fileCheckpointingEnabled: (config) => config.fileCheckpointing === true,
+    createCodingTools: (config) => createBedrockCodingTools(config),
+    createCodingToolBundle: (config, options) =>
+      createBedrockCodingToolBundle(config, options),
+    createExecutionTool: (name, config) =>
+      createBedrockExecutionTool(name, config),
+  });
+
+function externalSandboxAdapterFor(
+  config?: t.ToolExecutionConfig
+): ExternalSandboxEngineAdapter | undefined {
+  if (shouldUseCloudflareSandboxExecution(config)) {
+    return cloudflareAdapter;
+  }
+  if (shouldUseBedrockExecution(config)) {
+    return bedrockAdapter;
+  }
+  return undefined;
+}
+
+function createLocalExecutionTool(
+  name: string,
+  config: t.LocalExecutionConfig
+): t.GenericTool | undefined {
+  switch (name) {
+  case Constants.EXECUTE_CODE:
+    return createLocalCodeExecutionTool(config);
+  case Constants.BASH_TOOL:
+    return createLocalBashExecutionTool({ config });
+  case Constants.PROGRAMMATIC_TOOL_CALLING:
+    return createLocalProgrammaticToolCallingTool(config);
+  case Constants.BASH_PROGRAMMATIC_TOOL_CALLING:
+    return createLocalBashProgrammaticToolCallingTool(config);
+  default:
+    return undefined;
+  }
+}
+
+function filterCodingToolAllowlist(
   tools: t.GraphTools | undefined,
   selectedNames: Set<string>
 ): t.GraphTools | undefined {
@@ -94,7 +222,7 @@ function filterCloudflareCodingToolAllowlist(
   });
 }
 
-function pruneCloudflareCodingToolAllowlist(
+function pruneCodingToolAllowlist(
   toolMap: t.ToolMap,
   selectedNames: Set<string>
 ): void {
@@ -102,24 +230,6 @@ function pruneCloudflareCodingToolAllowlist(
     if (!selectedNames.has(name)) {
       toolMap.delete(name);
     }
-  }
-}
-
-function createLocalExecutionTool(
-  name: string,
-  config: t.LocalExecutionConfig
-): t.GenericTool | undefined {
-  switch (name) {
-  case Constants.EXECUTE_CODE:
-    return createLocalCodeExecutionTool(config);
-  case Constants.BASH_TOOL:
-    return createLocalBashExecutionTool({ config });
-  case Constants.PROGRAMMATIC_TOOL_CALLING:
-    return createLocalProgrammaticToolCallingTool(config);
-  case Constants.BASH_PROGRAMMATIC_TOOL_CALLING:
-    return createLocalBashProgrammaticToolCallingTool(config);
-  default:
-    return undefined;
   }
 }
 
@@ -150,46 +260,106 @@ function mergeToolsByName(
   return orderedTools;
 }
 
+function resolveExternalSandboxBinding(
+  adapter: ExternalSandboxEngineAdapter,
+  toolExecution: t.ToolExecutionConfig | undefined,
+  tools: t.GraphTools | undefined
+): t.GraphTools | undefined {
+  if (adapter.includeCodingTools(toolExecution)) {
+    return mergeToolsByName(
+      filterCodingToolAllowlist(
+        tools,
+        adapter.selectedCodingToolNames(toolExecution)
+      ),
+      adapter.createCodingTools(toolExecution)
+    );
+  }
+
+  const replacements = ((tools as t.GenericTool[] | undefined) ?? [])
+    .filter(
+      (existingTool): existingTool is t.GenericTool & { name: string } =>
+        'name' in existingTool &&
+        typeof existingTool.name === 'string' &&
+        CODE_EXECUTION_TOOLS.has(existingTool.name)
+    )
+    .map((existingTool) =>
+      adapter.createExecutionTool(existingTool.name, toolExecution)
+    )
+    .filter((replacement): replacement is t.GenericTool => replacement != null);
+
+  return replacements.length === 0
+    ? tools
+    : mergeToolsByName(tools, replacements);
+}
+
+function resolveExternalSandboxExecutionTools(
+  adapter: ExternalSandboxEngineAdapter,
+  toolExecution: t.ToolExecutionConfig | undefined,
+  toolMap: t.ToolMap,
+  hostCheckpointer?: t.LocalFileCheckpointer
+): ResolveLocalToolsResult {
+  const directToolNames = new Set<string>();
+  let fileCheckpointer: t.LocalFileCheckpointer | undefined;
+  const includeCodingTools = adapter.includeCodingTools(toolExecution);
+
+  if (includeCodingTools) {
+    pruneCodingToolAllowlist(
+      toolMap,
+      adapter.selectedCodingToolNames(toolExecution)
+    );
+    if (
+      adapter.fileCheckpointingEnabled(toolExecution) ||
+      hostCheckpointer != null
+    ) {
+      const bundle = adapter.createCodingToolBundle(toolExecution, {
+        checkpointer: hostCheckpointer,
+      });
+      fileCheckpointer = bundle.checkpointer;
+      for (const sandboxTool of bundle.tools) {
+        toolMap.set(sandboxTool.name, sandboxTool);
+        directToolNames.add(sandboxTool.name);
+      }
+    } else {
+      for (const sandboxTool of adapter.createCodingTools(toolExecution)) {
+        toolMap.set(sandboxTool.name, sandboxTool);
+        directToolNames.add(sandboxTool.name);
+      }
+    }
+  }
+
+  // Only relevant when the host pre-bound a code-execution tool by name and
+  // the coding suite is off; when the suite is on it already installed these.
+  for (const name of CODE_EXECUTION_TOOLS) {
+    if (includeCodingTools) continue;
+    if (!toolMap.has(name)) continue;
+
+    const sandboxTool = adapter.createExecutionTool(name, toolExecution);
+    if (sandboxTool == null) {
+      continue;
+    }
+
+    toolMap.set(name, sandboxTool);
+    directToolNames.add(name);
+  }
+
+  return { toolMap, directToolNames, fileCheckpointer };
+}
+
 export function resolveLocalToolsForBinding(args: {
   tools?: t.GraphTools;
   toolExecution?: t.ToolExecutionConfig;
 }): t.GraphTools | undefined {
-  if (
-    !shouldUseLocalExecution(args.toolExecution) &&
-    !shouldUseCloudflareSandboxExecution(args.toolExecution)
-  ) {
-    return args.tools;
+  const externalAdapter = externalSandboxAdapterFor(args.toolExecution);
+  if (externalAdapter != null) {
+    return resolveExternalSandboxBinding(
+      externalAdapter,
+      args.toolExecution,
+      args.tools
+    );
   }
 
-  if (shouldUseCloudflareSandboxExecution(args.toolExecution)) {
-    const cloudflareConfig = getCloudflareConfig(args.toolExecution);
-    if (shouldIncludeCodingTools(args.toolExecution)) {
-      const selectedNames =
-        getSelectedCloudflareCodingToolNames(cloudflareConfig);
-      return mergeToolsByName(
-        filterCloudflareCodingToolAllowlist(args.tools, selectedNames),
-        createCloudflareCodingTools(cloudflareConfig)
-      );
-    }
-
-    const replacements = ((args.tools as t.GenericTool[] | undefined) ?? [])
-      .filter(
-        (existingTool): existingTool is t.GenericTool & { name: string } =>
-          'name' in existingTool &&
-          typeof existingTool.name === 'string' &&
-          CODE_EXECUTION_TOOLS.has(existingTool.name)
-      )
-      .map((existingTool) =>
-        createCloudflareExecutionTool(existingTool.name, cloudflareConfig)
-      )
-      .filter(
-        (cloudflareTool): cloudflareTool is t.GenericTool =>
-          cloudflareTool != null
-      );
-
-    return replacements.length === 0
-      ? args.tools
-      : mergeToolsByName(args.tools, replacements);
+  if (!shouldUseLocalExecution(args.toolExecution)) {
+    return args.tools;
   }
 
   const localConfig = args.toolExecution?.local ?? {};
@@ -223,11 +393,10 @@ export function resolveLocalToolRegistry(args: {
   }
 
   const registry = new Map(args.toolRegistry ?? []);
-  const selectedNames = shouldUseCloudflareSandboxExecution(args.toolExecution)
-    ? getSelectedCloudflareCodingToolNames(
-      getCloudflareConfig(args.toolExecution)
-    )
-    : undefined;
+  const externalAdapter = externalSandboxAdapterFor(args.toolExecution);
+  const selectedNames = externalAdapter?.selectedCodingToolNames(
+    args.toolExecution
+  );
   for (const definition of createLocalCodingToolDefinitions()) {
     if (selectedNames != null && !selectedNames.has(definition.name)) {
       registry.delete(definition.name);
@@ -254,7 +423,8 @@ export function resolveLocalExecutionTools(args: {
   const directToolNames = new Set<string>();
   if (
     !shouldUseLocalExecution(args.toolExecution) &&
-    !shouldUseCloudflareSandboxExecution(args.toolExecution)
+    !shouldUseCloudflareSandboxExecution(args.toolExecution) &&
+    !shouldUseBedrockExecution(args.toolExecution)
   ) {
     return {
       toolMap: args.toolMap,
@@ -263,56 +433,18 @@ export function resolveLocalExecutionTools(args: {
   }
 
   const toolMap = new Map(args.toolMap);
-  let fileCheckpointer: t.LocalFileCheckpointer | undefined;
 
-  if (shouldUseCloudflareSandboxExecution(args.toolExecution)) {
-    const cloudflareConfig = getCloudflareConfig(args.toolExecution);
-    if (shouldIncludeCodingTools(args.toolExecution)) {
-      const selectedNames =
-        getSelectedCloudflareCodingToolNames(cloudflareConfig);
-      pruneCloudflareCodingToolAllowlist(toolMap, selectedNames);
-      if (
-        cloudflareConfig.fileCheckpointing === true ||
-        args.fileCheckpointer != null
-      ) {
-        const bundle = createCloudflareCodingToolBundle(cloudflareConfig, {
-          checkpointer: args.fileCheckpointer,
-        });
-        fileCheckpointer = bundle.checkpointer;
-        for (const cloudflareTool of bundle.tools) {
-          toolMap.set(cloudflareTool.name, cloudflareTool);
-          directToolNames.add(cloudflareTool.name);
-        }
-      } else {
-        for (const cloudflareTool of createCloudflareCodingTools(
-          cloudflareConfig
-        )) {
-          toolMap.set(cloudflareTool.name, cloudflareTool);
-          directToolNames.add(cloudflareTool.name);
-        }
-      }
-    }
-
-    const includeCodingTools = shouldIncludeCodingTools(args.toolExecution);
-    for (const name of CODE_EXECUTION_TOOLS) {
-      if (includeCodingTools) continue;
-      if (!toolMap.has(name)) continue;
-
-      const cloudflareTool = createCloudflareExecutionTool(
-        name,
-        cloudflareConfig
-      );
-      if (cloudflareTool == null) {
-        continue;
-      }
-
-      toolMap.set(name, cloudflareTool);
-      directToolNames.add(name);
-    }
-
-    return { toolMap, directToolNames, fileCheckpointer };
+  const externalAdapter = externalSandboxAdapterFor(args.toolExecution);
+  if (externalAdapter != null) {
+    return resolveExternalSandboxExecutionTools(
+      externalAdapter,
+      args.toolExecution,
+      toolMap,
+      args.fileCheckpointer
+    );
   }
 
+  let fileCheckpointer: t.LocalFileCheckpointer | undefined;
   const localConfig = args.toolExecution?.local ?? {};
 
   if (shouldIncludeCodingTools(args.toolExecution)) {
