@@ -1,5 +1,11 @@
 import type * as t from '@/types';
 import {
+  createLambdaMicroVMCodingToolBundle,
+  createLambdaMicroVMCodingTools,
+  createLambdaMicroVMExecutionTool,
+  LAMBDA_MICROVM_CODING_TOOL_NAMES,
+} from '@/tools/lambda';
+import {
   createBedrockCodingToolBundle,
   createBedrockCodingTools,
   createBedrockExecutionTool,
@@ -59,6 +65,12 @@ function shouldUseBedrockExecution(config?: t.ToolExecutionConfig): boolean {
   return config?.engine === 'bedrock-agentcore';
 }
 
+function shouldUseLambdaMicroVMExecution(
+  config?: t.ToolExecutionConfig
+): boolean {
+  return config?.engine === 'lambda-microvm';
+}
+
 function shouldIncludeCodingTools(config?: t.ToolExecutionConfig): boolean {
   return (
     (shouldUseLocalExecution(config) &&
@@ -66,7 +78,9 @@ function shouldIncludeCodingTools(config?: t.ToolExecutionConfig): boolean {
     (shouldUseCloudflareSandboxExecution(config) &&
       config?.cloudflare?.includeCodingTools !== false) ||
     (shouldUseBedrockExecution(config) &&
-      config?.bedrock?.includeCodingTools !== false)
+      config?.bedrock?.includeCodingTools !== false) ||
+    (shouldUseLambdaMicroVMExecution(config) &&
+      config?.lambda?.includeCodingTools !== false)
   );
 }
 
@@ -90,6 +104,17 @@ function getBedrockConfig(
     );
   }
   return config.bedrock;
+}
+
+function getLambdaMicroVMConfig(
+  config?: t.ToolExecutionConfig
+): t.LambdaMicroVMExecutionConfig {
+  if (config?.lambda == null) {
+    throw new Error(
+      'toolExecution.lambda is required when engine is "lambda-microvm".'
+    );
+  }
+  return config.lambda;
 }
 
 /**
@@ -173,6 +198,20 @@ const bedrockAdapter =
       createBedrockExecutionTool(name, config),
   });
 
+const lambdaMicroVMAdapter =
+  makeExternalSandboxAdapter<t.LambdaMicroVMExecutionConfig>({
+    resolveConfig: getLambdaMicroVMConfig,
+    includeCodingTools: (config) => config.includeCodingTools !== false,
+    selectedCodingToolNames: (config) =>
+      new Set(config.codingToolNames ?? LAMBDA_MICROVM_CODING_TOOL_NAMES),
+    fileCheckpointingEnabled: (config) => config.fileCheckpointing === true,
+    createCodingTools: (config) => createLambdaMicroVMCodingTools(config),
+    createCodingToolBundle: (config, options) =>
+      createLambdaMicroVMCodingToolBundle(config, options),
+    createExecutionTool: (name, config) =>
+      createLambdaMicroVMExecutionTool(name, config),
+  });
+
 function externalSandboxAdapterFor(
   config?: t.ToolExecutionConfig
 ): ExternalSandboxEngineAdapter | undefined {
@@ -181,6 +220,9 @@ function externalSandboxAdapterFor(
   }
   if (shouldUseBedrockExecution(config)) {
     return bedrockAdapter;
+  }
+  if (shouldUseLambdaMicroVMExecution(config)) {
+    return lambdaMicroVMAdapter;
   }
   return undefined;
 }
@@ -424,7 +466,8 @@ export function resolveLocalExecutionTools(args: {
   if (
     !shouldUseLocalExecution(args.toolExecution) &&
     !shouldUseCloudflareSandboxExecution(args.toolExecution) &&
-    !shouldUseBedrockExecution(args.toolExecution)
+    !shouldUseBedrockExecution(args.toolExecution) &&
+    !shouldUseLambdaMicroVMExecution(args.toolExecution)
   ) {
     return {
       toolMap: args.toolMap,

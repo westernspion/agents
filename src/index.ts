@@ -32,6 +32,7 @@ export * from './tools/handlers';
 export * from './tools/local';
 export * from './tools/cloudflare';
 export * from './tools/bedrock';
+export * from './tools/lambda';
 export * from './tools/search';
 
 /* Misc. */

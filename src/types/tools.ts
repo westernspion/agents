@@ -529,7 +529,8 @@ export type ToolExecutionEngine =
   | 'sandbox'
   | 'local'
   | 'cloudflare-sandbox'
-  | 'bedrock-agentcore';
+  | 'bedrock-agentcore'
+  | 'lambda-microvm';
 
 /**
  * Records pre-write file contents so callers can rewind edits/writes
@@ -1089,6 +1090,103 @@ export type BedrockCodeInterpreterExecutionConfig = {
   postEditSyntaxCheck?: LocalExecutionConfig['postEditSyntaxCheck'];
 };
 
+/** Result of a shell command run inside a Lambda MicroVM. */
+export type LambdaMicroVMExecResult = {
+  stdout: string;
+  stderr: string;
+  exitCode: number;
+};
+
+/** A directory entry returned by the MicroVM agent's list operation. */
+export type LambdaMicroVMDirEntry = {
+  name: string;
+  type: 'file' | 'directory' | 'symlink';
+  size?: number;
+};
+
+/**
+ * Data-plane seam the Lambda MicroVM engine talks to — the in-VM agent.
+ *
+ * Unlike AgentCore (which ships a built-in code-interpreter API), a Lambda
+ * MicroVM is a bare isolated VM: AWS only provides the control plane
+ * (`RunMicrovm` / `Suspend` / `Resume` / `Terminate` + `CreateMicrovmAuthToken`)
+ * and an HTTPS endpoint. The *application inside the VM is yours*. This
+ * interface is the small HTTP contract that in-VM agent must satisfy;
+ * `createLambdaMicroVMHttpRuntime` is the reference client that calls it over
+ * the MicroVM endpoint with the `X-aws-proxy-auth` token.
+ *
+ * Paths are MicroVM-absolute (e.g. `/workspace/app.py`); the engine clamps
+ * them to `workspaceRoot` before calling. Implementations MUST throw an
+ * `ENOENT`-coded error for a missing file and surface a stalled call as
+ * `WorkspaceClientTimeoutError` (SPEC.md §6.1).
+ */
+export interface LambdaMicroVMRuntime {
+  exec(
+    command: string,
+    options?: {
+      timeoutMs?: number;
+      cwd?: string;
+      env?: Record<string, string | undefined>;
+    }
+  ): Promise<LambdaMicroVMExecResult>;
+  readFile(path: string): Promise<Buffer>;
+  writeFile(path: string, content: Buffer): Promise<void>;
+  listFiles(path: string): Promise<LambdaMicroVMDirEntry[]>;
+  mkdir(path: string): Promise<void>;
+  deleteFile(path: string): Promise<void>;
+}
+
+/**
+ * Execution settings for `engine: 'lambda-microvm'`. Mirrors the other
+ * Tier-2 backends: supplying a `runtime` (an in-VM agent client) inherits the
+ * entire local coding suite through the `WorkspaceFS` + `LocalSpawn` seams.
+ */
+export type LambdaMicroVMExecutionConfig = {
+  /** In-VM agent client, or a (cached) factory that boots/locates one. */
+  runtime:
+    | LambdaMicroVMRuntime
+    | (() => LambdaMicroVMRuntime | Promise<LambdaMicroVMRuntime>);
+  /** Working directory inside the MicroVM. Defaults to `/workspace`. */
+  workspaceRoot?: string;
+  /** Extra environment variables exported before each command. */
+  env?: Record<string, string | undefined>;
+  /** Default timeout for MicroVM operations, in milliseconds. */
+  timeoutMs?: number;
+  /** Maximum stdout/stderr characters surfaced to the model. */
+  maxOutputChars?: number;
+  /**
+   * Add the built-in coding suite when `engine` is `lambda-microvm`.
+   * Defaults to true, matching the other process-based backends.
+   */
+  includeCodingTools?: boolean;
+  /**
+   * Optional exact coding-tool names to expose. Defaults to
+   * `LAMBDA_MICROVM_CODING_TOOL_NAMES` (the suite minus programmatic tool
+   * calling, which this engine does not implement — SPEC.md §10).
+   */
+  codingToolNames?: readonly string[];
+  /** Optional shell executable for bash-style tools. Defaults to `bash`. */
+  shell?: string;
+  /** Optional project-level compile check configuration. */
+  compileCheck?: LocalExecutionConfig['compileCheck'];
+  /** Optional read-only guard for mutating coding tools. */
+  readOnly?: boolean;
+  /** Permit dangerous commands that the validator otherwise blocks. */
+  allowDangerousCommands?: LocalExecutionConfig['allowDangerousCommands'];
+  /** Tree-sitter-bash AST validation pass for bash commands. */
+  bashAst?: LocalExecutionConfig['bashAst'];
+  /** Enable per-Run file checkpointing against the MicroVM workspace. */
+  fileCheckpointing?: LocalExecutionConfig['fileCheckpointing'];
+  /** Maximum bytes to read in `read_file` before returning a stub. */
+  maxReadBytes?: LocalExecutionConfig['maxReadBytes'];
+  /** Controls whether `read_file` returns binary files as attachments. */
+  attachReadAttachments?: LocalExecutionConfig['attachReadAttachments'];
+  /** Maximum pre-encoding byte size to embed inline. */
+  maxAttachmentBytes?: LocalExecutionConfig['maxAttachmentBytes'];
+  /** Run a fast per-file syntax check after successful edits/writes. */
+  postEditSyntaxCheck?: LocalExecutionConfig['postEditSyntaxCheck'];
+};
+
 export type ToolExecutionConfig = {
   /** `sandbox` preserves the remote Code API behavior and is the default. */
   engine?: ToolExecutionEngine;
@@ -1098,6 +1196,8 @@ export type ToolExecutionConfig = {
   cloudflare?: CloudflareSandboxExecutionConfig;
   /** AgentCore Code Interpreter settings used when `engine` is `bedrock-agentcore`. */
   bedrock?: BedrockCodeInterpreterExecutionConfig;
+  /** Lambda MicroVM settings used when `engine` is `lambda-microvm`. */
+  lambda?: LambdaMicroVMExecutionConfig;
 };
 
 export type ProgrammaticCache = {
